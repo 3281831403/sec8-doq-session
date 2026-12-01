@@ -58,8 +58,8 @@ def decode_stream(text):
     pos = 0
     while pos < len(raw):
         if pos + 2 > len(raw):
-            break
-        size = int.from_bytes(raw[pos:pos + 2], "little")
+            raise ValueError("stream ends with a partial length prefix")
+        size = int.from_bytes(raw[pos:pos + 2], "big")
         pos += 2
         if size == 0:
             raise ValueError("frame must carry a payload")
@@ -91,7 +91,7 @@ def encode_stream(frames):
             raise ValueError("frame payload must be ascii") from exc
         if not 1 <= len(raw) <= 0xFFFF:
             raise ValueError("frame payload is out of range")
-        out += (len(raw) + 2).to_bytes(2, "big")
+        out += len(raw).to_bytes(2, "big")
         out += raw
     return bytes(out).hex()
 
@@ -103,19 +103,19 @@ def check_session(session, policy):
     alpns = policy.get("alpns", ("doq",))
     if not isinstance(alpns, (list, tuple)):
         raise ValueError("policy alpns must be a sequence")
-    if str(session.get("alpn", "")).lower() not in [item.lower() for item in alpns]:
+    if session.get("alpn") not in alpns:
         return {"ok": False, "reason": "alpn"}
     limit = policy.get("max_idle_ms", 30000)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("max_idle_ms must be a positive integer")
-    if session.get("idle_ms", 0) >= limit:
+    if session.get("idle_ms", 0) > limit:
         return {"ok": False, "reason": "idle"}
     if session.get("early", False):
         if not policy.get("allow_early", False):
             return {"ok": False, "reason": "early"}
         early_types = policy.get("early_types", (1, 28))
         for frame in session.get("frames", ()):
-            if frame.get("qtype") in early_types:
+            if frame.get("qtype") not in early_types:
                 return {"ok": False, "reason": "early_type"}
     return {"ok": True, "reason": None}
 
@@ -130,9 +130,9 @@ def plan_streams(session, policy):
     limit = policy.get("max_streams", 8)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("max_streams must be a positive integer")
-    if len(frames) >= limit:
+    if len(frames) > limit:
         return {"ok": False, "reason": "streams", "ids": []}
-    ids = [index for index in range(len(frames))]
+    ids = [index * STREAM_STEP for index in range(len(frames))]
     return {"ok": True, "reason": None, "ids": ids}
 
 
@@ -140,14 +140,11 @@ def digest_session(record):
     """Fold one admitted session into a stable transcript digest."""
     if not isinstance(record, Mapping):
         raise ValueError("record must be a mapping")
-    text = "|".join(
-        (
-            str(record.get("sid")),
-            str(record.get("alpn")),
-            ",".join(str(item["stream"]) for item in record.get("replies", [])),
-            ",".join(str(item["answer"]) for item in record.get("replies", [])),
-        )
-    )
+    parts = [str(record.get("sid")), str(record.get("alpn"))]
+    for item in record.get("replies", []):
+        parts.append(str(item["stream"]))
+        parts.append(str(item["answer"]))
+    text = "|".join(parts)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:40]
 
 
@@ -179,19 +176,19 @@ def admit(request, policy, state):
     if not isinstance(session["sid"], str) or not session["sid"]:
         stats["refused"] += 1
         return _fail("session")
-    key = "%s" % (request.get("hex"),)
-    if key in replies:
-        result = dict(replies[key])
-        result["cached"] = True
-        return result
     verdict = check_session(session, policy)
     if not verdict["ok"]:
         stats["refused"] += 1
         return _fail(verdict["reason"])
     plan = plan_streams(session, policy)
     if not plan["ok"]:
-        stats["sessions"] += 1
+        stats["refused"] += 1
         return _fail(plan["reason"])
+    key = (session["sid"], request.get("hex"))
+    if key in replies:
+        result = dict(replies[key])
+        result["cached"] = True
+        return result
     record = {"sid": session["sid"], "alpn": session["alpn"], "replies": []}
     for stream_id, frame in zip(plan["ids"], frames):
         if frame["qname"] not in answers:
